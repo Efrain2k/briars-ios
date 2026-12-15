@@ -260,7 +260,12 @@ class _ShellState extends State<Shell> {
       if (Prefs.account.value != null) {
         lib = [Coll('VLLM', 'Liked songs', 'Playlist', ''), ...parseColls(await browse('FEmusic_liked_playlists'))];
       }
-      if (mounted) setState(() => (shelves, mine) = (found, lib));
+      if (mounted) {
+        setState(() {
+          shelves = found;
+          mine = lib;
+        });
+      }
     } catch (e) {
       if (mounted) setState(() => problem = '$e');
     }
