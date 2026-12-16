@@ -1,5 +1,7 @@
 name: Build IPA
 on: [push, workflow_dispatch]
+permissions:
+  contents: write
 jobs:
   ipa:
     runs-on: macos-latest
@@ -22,7 +24,7 @@ jobs:
           done
       - run: flutter pub get
       - name: Set up the project (this step may stop at a signing check, which is fine)
-        run: flutter build ios --release --no-codesign || true
+        run: flutter build ios --release --no-codesign --build-name 0.4.${{ github.run_number }} --build-number ${{ github.run_number }} || true
       - name: Build without any code signing
         run: |
           cd ios
@@ -35,3 +37,19 @@ jobs:
           zip -qry Briars.ipa Payload
       - uses: actions/upload-artifact@v4
         with: { name: Briars-IPA, path: Briars.ipa }
+      - name: Publish for SideStore updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python3 - <<'PY'
+          import json, os, datetime
+          repo = os.environ['GITHUB_REPOSITORY']
+          v = '0.4.' + os.environ['GITHUB_RUN_NUMBER']
+          base = f'https://github.com/{repo}/releases/download/latest'
+          app = {'name': 'Briars Music', 'bundleIdentifier': 'com.briars.briars', 'developerName': repo.split('/')[0], 'version': v,
+                 'versionDate': datetime.date.today().isoformat(), 'downloadURL': base + '/Briars.ipa', 'size': os.path.getsize('Briars.ipa'),
+                 'localizedDescription': 'YouTube Music client', 'iconURL': f'https://raw.githubusercontent.com/{repo}/main/icon.png'}
+          json.dump({'name': 'Briars', 'identifier': 'com.briars.source', 'apps': [app]}, open('apps.json', 'w'), indent=2)
+          PY
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest Briars.ipa apps.json --title "Latest build" --notes "Briars Music build ${{ github.run_number }}"

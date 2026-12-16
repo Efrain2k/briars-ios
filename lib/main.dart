@@ -98,15 +98,20 @@ class Player extends BaseAudioHandler with SeekHandler {
         try {
           final l = await audioLink(id, saver: Prefs.saver.value);
           return (url: l.url, ua: l.ua as String?);
-        } catch (_) {
-          final m = await yt.videos.streams.getManifest(id, ytClients: [YoutubeApiClient.androidVr, YoutubeApiClient.ios]);
-          return (url: m.audioOnly.where((s) => s.container == StreamContainer.mp4).withHighestBitrate().url, ua: null as String?);
+        } catch (first) {
+          try {
+            final m = await yt.videos.streams.getManifest(id, ytClients: [YoutubeApiClient.androidVr, YoutubeApiClient.ios]);
+            return (url: m.audioOnly.where((s) => s.container == StreamContainer.mp4).withHighestBitrate().url, ua: null as String?);
+          } catch (second) {
+            throw '$first | other method: $second';
+          }
         }
       }();
 
   void _fail(Object e) {
     _links.remove(now?.id);
-    error.value = 'Couldn’t play this song. Tap it to try again.';
+    final why = '$e'.replaceAll('\n', ' ');
+    error.value = 'Couldn’t play: ${why.length > 150 ? why.substring(0, 150) : why}';
     debugPrint('$e');
   }
 
@@ -174,24 +179,29 @@ Widget cover(String url, {double? size, double radius = 16, String? fallback}) =
 Widget trackList(List<Track> list, {bool queue = false, Widget? header}) => ListenableBuilder(
     listenable: player.changed,
     builder: (context, _) => ListView.builder(
-        padding: EdgeInsets.fromLTRB(header == null ? 8 : 0, header == null ? 8 : 0, header == null ? 8 : 0, 8),
+        padding: EdgeInsets.fromLTRB(0, header == null ? 8 : 0, 0, 8),
         itemCount: list.length + (header == null ? 0 : 1),
         itemBuilder: (context, k) {
           if (header != null && k == 0) return header;
           final i = header == null ? k : k - 1;
           final t = list[i];
-          return Padding(padding: EdgeInsets.symmetric(horizontal: header == null ? 0 : 8), child: ListTile(
-            selected: player.now?.id == t.id,
-            selectedTileColor: seed.withValues(alpha: 0.14),
-            shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
+          final on = player.now?.id == t.id;
+          return Padding(
+              padding: const EdgeInsets.fromLTRB(12, 1.5, 12, 1.5),
+              child: Material(
+                  color: on ? seed.withValues(alpha: 0.28) : const Color(0xFF241D38),
+                  clipBehavior: Clip.antiAlias,
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(i == 0 ? 28 : 8), bottom: Radius.circular(i == list.length - 1 ? 28 : 8))),
+                  child: ListTile(
+            selected: on,
             leading: cover(t.art, size: 52, radius: 12),
             title: Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis),
             subtitle: Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis),
             onTap: () => queue ? player.jump(i) : player.start(list, i),
-          ));
+          )));
         }));
 
-Widget heading(String s) => Padding(padding: const EdgeInsets.fromLTRB(20, 12, 20, 8), child: Text(s, style: const TextStyle(fontSize: 30, fontWeight: FontWeight.w800)));
+Widget heading(String s) => Padding(padding: const EdgeInsets.fromLTRB(20, 12, 20, 8), child: Text(s, style: const TextStyle(fontSize: 40, fontWeight: FontWeight.w900, letterSpacing: -1)));
 
 Widget shelf(BuildContext context, String title, List<Object> l) {
   if (l.isEmpty) return const SizedBox.shrink();
@@ -208,7 +218,7 @@ Widget shelf(BuildContext context, String title, List<Object> l) {
             itemBuilder: (_, i) {
               final it = l[i];
               final (name, sub, art) = it is Track ? (it.title, it.artist, it.art) : (it as Coll).let3;
-              return GestureDetector(
+              return Bouncy(
                   onTap: () => it is Track
                       ? player.start(songs, songs.indexOf(it))
                       : Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => PlaylistPage(it as Coll))),
@@ -302,7 +312,7 @@ class _ShellState extends State<Shell> {
                     title: const Text('Couldn’t load music'),
                     subtitle: Text(problem!, maxLines: 3, overflow: TextOverflow.ellipsis),
                     trailing: TextButton(onPressed: _load, child: const Text('Retry'))),
-              if (problem == null && shelves.isEmpty) const Padding(padding: EdgeInsets.all(24), child: Center(child: CircularProgressIndicator())),
+              if (problem == null && shelves.isEmpty) const Padding(padding: EdgeInsets.all(24), child: Center(child: Loader())),
               if (Prefs.account.value == null) Card(margin: const EdgeInsets.fromLTRB(16, 4, 16, 4), color: const Color(0xFF2E2547), child: ListTile(leading: const Icon(Icons.account_circle_outlined), title: const Text('Sign in for your playlists and recommendations'), trailing: const Icon(Icons.chevron_right), onTap: () => open(const SignInPage()))),
               for (final sh in shelves) shelf(context, sh.title, sh.items),
               const SizedBox(height: 12),
@@ -355,11 +365,16 @@ class _ShellState extends State<Shell> {
       bottomNavigationBar: Column(mainAxisSize: MainAxisSize.min, children: [
         SafeArea(top: false, bottom: wide, child: const MiniPlayer()),
         if (!wide)
-          NavigationBar(
-              backgroundColor: const Color(0xFF171226),
-              selectedIndex: tab,
-              onDestinationSelected: (i) => setState(() => tab = i),
-              destinations: [for (final d in items) NavigationDestination(icon: Icon(d.$1), selectedIcon: Icon(d.$2), label: d.$3)]),
+          SafeArea(
+              top: false,
+              child: Padding(
+                  padding: const EdgeInsets.fromLTRB(14, 2, 14, 4),
+                  child: Material(
+                      color: const Color(0xFF2B2440),
+                      borderRadius: BorderRadius.circular(36),
+                      child: Padding(
+                          padding: const EdgeInsets.all(6),
+                          child: Row(children: [for (var n = 0; n < items.length; n++) Expanded(child: NavPill(items[n].$1, items[n].$2, items[n].$3, n == tab, () => setState(() => tab = n)))]))))),
       ]),
     );
   }
@@ -402,10 +417,12 @@ class _SearchPageState extends State<SearchPage> {
   @override
   Widget build(BuildContext context) => Scaffold(
         appBar: AppBar(
+            scrolledUnderElevation: 0,
+            surfaceTintColor: Colors.transparent,
             backgroundColor: Colors.transparent,
             title: TextField(controller: ctl, autofocus: widget.query == null, textInputAction: TextInputAction.search, onSubmitted: go, decoration: const InputDecoration(hintText: 'Search YouTube Music', border: InputBorder.none))),
         body: Column(children: [
-          if (busy) const LinearProgressIndicator(),
+          if (busy) const Padding(padding: EdgeInsets.all(8), child: Loader(size: 36)),
           if (err != null) ListTile(title: const Text('Search failed'), subtitle: Text(err!, maxLines: 3)),
           if (!busy && err == null && res.isEmpty && ctl.text.isNotEmpty) const Padding(padding: EdgeInsets.all(24), child: Text('No songs found.', style: TextStyle(color: Colors.white60))),
           Expanded(child: trackList(res)),
@@ -421,7 +438,7 @@ class SettingsPage extends StatelessWidget {
     Widget sw(String t, String sub, ValueNotifier<bool> n) => ValueListenableBuilder<bool>(valueListenable: n, builder: (_, v, __) => SwitchListTile(title: Text(t), subtitle: Text(sub), value: v, onChanged: (x) => n.value = x));
     Widget group(String t) => Padding(padding: const EdgeInsets.fromLTRB(20, 20, 20, 4), child: Text(t, style: TextStyle(color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.w700)));
     return Scaffold(
-      appBar: AppBar(backgroundColor: Colors.transparent, title: const Text('Settings')),
+      appBar: AppBar(scrolledUnderElevation: 0, surfaceTintColor: Colors.transparent, backgroundColor: Colors.transparent, title: const Text('Settings')),
       body: ListView(children: [
         group('Account'),
         ValueListenableBuilder<String?>(
@@ -440,7 +457,7 @@ class SettingsPage extends StatelessWidget {
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Cleared')));
         }),
         group('About'),
-        const ListTile(title: Text('Briars Music'), subtitle: Text('Version 0.2.0 · for iPhone and iPad')),
+        const ListTile(title: Text('Briars Music'), subtitle: Text('Version 0.4.0 · for iPhone and iPad')),
       ]),
     );
   }
@@ -489,7 +506,7 @@ class MiniPlayer extends StatelessWidget {
                           cover(t.art, size: 52, radius: 14),
                           const SizedBox(width: 12),
                           Expanded(
-                              child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                              child: Column(mainAxisSize: MainAxisSize.min, crossAxisAlignment: CrossAxisAlignment.start, children: [
                             Text(t.title, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(fontWeight: FontWeight.w600)),
                             Text(t.artist, maxLines: 1, overflow: TextOverflow.ellipsis, style: const TextStyle(color: Colors.white60, fontSize: 13)),
                           ])),
@@ -516,7 +533,7 @@ class NowPlaying extends StatelessWidget {
                       duration: const Duration(milliseconds: 500),
                       decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Color.lerp(c.primaryContainer, Colors.black, 0.35)!, const Color(0xFF0D0B12)])),
                       child: Scaffold(
-                        appBar: AppBar(backgroundColor: Colors.transparent, leading: IconButton(icon: const Icon(Icons.keyboard_arrow_down), onPressed: () => Navigator.pop(context)), actions: [
+                        appBar: AppBar(scrolledUnderElevation: 0, surfaceTintColor: Colors.transparent, backgroundColor: Colors.transparent, leading: IconButton(icon: const Icon(Icons.keyboard_arrow_down), onPressed: () => Navigator.pop(context)), actions: [
                           ValueListenableBuilder<List<Track>>(valueListenable: Prefs.liked, builder: (_, __, ___) => IconButton(icon: Icon(Prefs.isLiked(t) ? Icons.favorite : Icons.favorite_border), onPressed: () => Prefs.toggleLike(t))),
                           if (MediaQuery.sizeOf(context).width < 700) IconButton(icon: const Icon(Icons.queue_music), onPressed: () => showModalBottomSheet<void>(context: context, showDragHandle: true, builder: (_) => trackList(player.tracks, queue: true))),
                         ]),
@@ -609,7 +626,7 @@ class SignInPage extends StatelessWidget {
   const SignInPage({super.key});
   @override
   Widget build(BuildContext context) => Scaffold(
-      appBar: AppBar(title: const Text('Sign in to YouTube Music')),
+      appBar: AppBar(scrolledUnderElevation: 0, surfaceTintColor: Colors.transparent, title: const Text('Sign in to YouTube Music')),
       body: InAppWebView(
           initialUrlRequest: URLRequest(url: WebUri('https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F')),
           initialSettings: InAppWebViewSettings(userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_3 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.3 Mobile/15E148 Safari/604.1'),
@@ -702,7 +719,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
               final top = MediaQuery.paddingOf(context).top + kToolbarHeight;
               return Scaffold(
                 extendBodyBehindAppBar: true,
-                appBar: AppBar(backgroundColor: Colors.transparent, actions: [IconButton(icon: const Icon(Icons.palette_outlined), onPressed: _customize)]),
+                appBar: AppBar(scrolledUnderElevation: 0, surfaceTintColor: Colors.transparent, backgroundColor: Colors.transparent, actions: [IconButton(icon: const Icon(Icons.palette_outlined), onPressed: _customize)]),
                 bottomNavigationBar: SafeArea(top: false, child: const MiniPlayer()),
                 body: trackList(list,
                     header: Container(
@@ -716,7 +733,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
                           Text(widget.c.title, textAlign: TextAlign.center, style: const TextStyle(fontSize: 26, fontWeight: FontWeight.w800)),
                           if (widget.c.sub.isNotEmpty) Text(widget.c.sub, style: const TextStyle(color: Colors.white60)),
                           const SizedBox(height: 14),
-                          if (tracks == null && err == null) const LinearProgressIndicator(),
+                          if (tracks == null && err == null) const Padding(padding: EdgeInsets.all(8), child: Loader(size: 36)),
                           if (err != null) Text(err!, maxLines: 3),
                           if (list.isNotEmpty)
                             Row(mainAxisAlignment: MainAxisAlignment.center, children: [
@@ -728,4 +745,91 @@ class _PlaylistPageState extends State<PlaylistPage> {
               );
             });
       });
+}
+
+/// Cards and buttons that squish when pressed and spring back.
+class Bouncy extends StatefulWidget {
+  const Bouncy({super.key, required this.child, required this.onTap});
+  final Widget child;
+  final VoidCallback onTap;
+  @override
+  State<Bouncy> createState() => _BouncyState();
+}
+
+class _BouncyState extends State<Bouncy> {
+  bool down = false;
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+      onTapDown: (_) => setState(() => down = true),
+      onTapCancel: () => setState(() => down = false),
+      onTapUp: (_) => setState(() => down = false),
+      onTap: widget.onTap,
+      child: AnimatedScale(scale: down ? 0.92 : 1, duration: Duration(milliseconds: down ? 120 : 500), curve: down ? Curves.easeOut : Curves.elasticOut, child: widget.child));
+}
+
+/// Bottom navigation item: the selected one grows into a labelled pill with a springy ease.
+class NavPill extends StatelessWidget {
+  const NavPill(this.icon, this.activeIcon, this.label, this.on, this.onTap, {super.key});
+  final IconData icon, activeIcon;
+  final String label;
+  final bool on;
+  final VoidCallback onTap;
+  @override
+  Widget build(BuildContext context) => GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: onTap,
+      child: AnimatedContainer(
+          duration: const Duration(milliseconds: 450),
+          curve: Curves.easeOutBack,
+          height: 54,
+          decoration: BoxDecoration(color: on ? const Color(0xFFD0BCFF) : Colors.transparent, borderRadius: BorderRadius.circular(on ? 27 : 20)),
+          child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+            Icon(on ? activeIcon : icon, color: on ? const Color(0xFF381E72) : Colors.white70),
+            AnimatedSize(
+                duration: const Duration(milliseconds: 350),
+                curve: Curves.easeOutBack,
+                child: on ? Padding(padding: const EdgeInsets.only(left: 6), child: Text(label, style: const TextStyle(color: Color(0xFF381E72), fontWeight: FontWeight.w700))) : const SizedBox.shrink()),
+          ])));
+}
+
+/// A blob that keeps morphing between shapes: the Material 3 Expressive loading indicator.
+class Loader extends StatefulWidget {
+  const Loader({super.key, this.size = 44});
+  final double size;
+  @override
+  State<Loader> createState() => _LoaderState();
+}
+
+class _LoaderState extends State<Loader> with SingleTickerProviderStateMixin {
+  late final c = AnimationController(vsync: this, duration: const Duration(seconds: 5))..repeat();
+  @override
+  void dispose() {
+    c.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Center(
+      child: AnimatedBuilder(animation: c, builder: (_, __) => CustomPaint(size: Size.square(widget.size), painter: BlobPainter(c.value, Theme.of(context).colorScheme.primary))));
+}
+
+class BlobPainter extends CustomPainter {
+  BlobPainter(this.t, this.color);
+  final double t;
+  final Color color;
+  @override
+  void paint(Canvas canvas, Size size) {
+    final r = size.width / 2, w = 0.5 + 0.5 * math.cos(t * 4 * math.pi);
+    final path = Path();
+    for (var i = 0; i <= 120; i++) {
+      final a = i / 120 * 2 * math.pi, spin = a + t * 2 * math.pi;
+      final rad = r * (0.78 + 0.16 * (w * math.cos(3 * spin) + (1 - w) * math.cos(6 * spin)));
+      final p = Offset(r + rad * math.cos(a), r + rad * math.sin(a));
+      i == 0 ? path.moveTo(p.dx, p.dy) : path.lineTo(p.dx, p.dy);
+    }
+    canvas.drawPath(path..close(), Paint()..color = color);
+  }
+
+  @override
+  bool shouldRepaint(BlobPainter old) => old.t != t || old.color != color;
 }

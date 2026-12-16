@@ -130,104 +130,39 @@ const _clients = <Map<String, Object>>[
   },
 ];
 
-/// A direct audio link that iOS can play (m4a), plus the User-Agent it was issued for.
+Future<bool> _reachable(String url, String ua) async {
+  try {
+    final r = await http.get(Uri.parse(url), headers: {'User-Agent': ua, 'Range': 'bytes=0-1'}).timeout(const Duration(seconds: 8));
+    return r.statusCode == 200 || r.statusCode == 206;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// A direct audio link that iOS can play, checked before use, plus the User-Agent it was issued for.
 Future<({Uri url, String ua})> audioLink(String id, {required bool saver}) async {
-  Object? last;
+  final why = <String>[];
   for (final c in _clients) {
+    final ctx = c['ctx'] as Map<String, Object>;
+    final name = ctx['clientName'] as String, ua = c['ua'] as String;
     try {
-      final ctx = c['ctx'] as Map<String, Object>;
       final j = await _post(
           'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
           {'context': {'client': ctx}, 'videoId': id, 'contentCheckOk': true, 'racyCheckOk': true},
-          {'User-Agent': c['ua'] as String, 'X-YouTube-Client-Name': c['id'] as String, 'X-YouTube-Client-Version': ctx['clientVersion'] as String});
+          {'User-Agent': ua, 'X-YouTube-Client-Name': c['id'] as String, 'X-YouTube-Client-Version': ctx['clientVersion'] as String});
       final f = ((j['streamingData']?['adaptiveFormats'] as List?) ?? [])
           .where((x) => (x['mimeType'] as String).startsWith('audio/mp4') && x['url'] != null)
           .toList()
         ..sort((a, b) => (a['bitrate'] as int).compareTo(b['bitrate'] as int));
-      if (f.isEmpty) throw 'no playable audio from ${ctx['clientName']}';
-      return (url: Uri.parse((saver ? f.first : f.last)['url'] as String), ua: c['ua'] as String);
+      for (final x in saver ? f : f.reversed) {
+        if (await _reachable(x['url'] as String, ua)) return (url: Uri.parse(x['url'] as String), ua: ua);
+      }
+      final hls = j['streamingData']?['hlsManifestUrl'] as String?;
+      if (hls != null) return (url: Uri.parse(hls), ua: ua);
+      why.add('$name: ${f.isEmpty ? (j['playabilityStatus']?['reason'] ?? j['playabilityStatus']?['status'] ?? 'no audio') : 'links refused'}');
     } catch (e) {
-      last = e;
+      why.add('$name: $e');
     }
   }
-  throw last ?? 'no link';
-}
-
-Future<dynamic> browse(String id) => _post('https://music.youtube.com/youtubei/v1/browse?prettyPrint=false',
-    {'context': {'client': {'clientName': 'WEB_REMIX', 'clientVersion': '1.20250101.01.00', 'hl': 'en', 'gl': 'US'}}, 'browseId': id},
-    {'Origin': 'https://music.youtube.com', 'User-Agent': _web, ..._auth()});
-
-String _txt(dynamic runs) => ((runs as List?) ?? []).map((r) => r['text']).join();
-String _sized(String url, int n) => url.contains('googleusercontent') || url.contains('ggpht') ? '${url.split('=').first}=w$n-h$n-l90-rj' : url;
-
-/// A card from a shelf: a playable song, or a playlist/album to open.
-Object? _two(Map r) {
-  try {
-    final title = _txt(r['title']['runs']);
-    final sub = _txt(r['subtitle']?['runs']);
-    final thumbs = r['thumbnailRenderer']['musicThumbnailRenderer']['thumbnail']['thumbnails'] as List;
-    final url = thumbs.last['url'] as String;
-    final nav = r['navigationEndpoint'];
-    final vid = nav['watchEndpoint']?['videoId'] as String?;
-    if (vid != null) {
-      final parts = sub.split(' • ');
-      if (parts.length > 1 && (parts.first == 'Song' || parts.first == 'Video')) parts.removeAt(0);
-      return Track(id: vid, title: title, artist: parts.first, art: _sized(url, 300), bigArt: _sized(url, 1000));
-    }
-    final b = nav['browseEndpoint']?['browseId'] as String?;
-    return b == null ? null : Coll(b, title, sub, _sized(url, 300));
-  } catch (_) {
-    return null;
-  }
-}
-
-List<Shelf> parseShelves(dynamic j) {
-  final out = <Shelf>[];
-  void walk(dynamic n) {
-    if (n is Map) {
-      final s = n['musicCarouselShelfRenderer'];
-      if (s is Map) {
-        final title = _txt(s['header']?['musicCarouselShelfBasicHeaderRenderer']?['title']?['runs']);
-        final items = <Object>[];
-        for (final c in (s['contents'] as List? ?? [])) {
-          final two = c['musicTwoRowItemRenderer'];
-          final one = c['musicResponsiveListItemRenderer'];
-          final o = two is Map ? _two(two) : one is Map ? _item(one) : null;
-          if (o != null) items.add(o);
-        }
-        if (title.isNotEmpty && items.isNotEmpty) out.add(Shelf(title, items));
-        return;
-      }
-      n.values.forEach(walk);
-    } else if (n is List) {
-      n.forEach(walk);
-    }
-  }
-  walk(j);
-  return out;
-}
-
-List<Coll> parseColls(dynamic j) {
-  final out = <Coll>[];
-  void walk(dynamic n) {
-    if (n is Map) {
-      final r = n['musicTwoRowItemRenderer'];
-      if (r is Map) {
-        final o = _two(r);
-        if (o is Coll) out.add(o);
-        return;
-      }
-      n.values.forEach(walk);
-    } else if (n is List) {
-      n.forEach(walk);
-    }
-  }
-  walk(j);
-  return out;
-}
-
-Future<List<Track>> playlistTracks(String id, String art) async {
-  final out = <Track>[];
-  _walk(await browse(id.startsWith('VL') || id.startsWith('MPRE') || id.startsWith('FE') ? id : 'VL$id'), out, art);
-  return out;
+  throw why.join(' | ');
 }
