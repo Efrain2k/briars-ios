@@ -1,55 +1,166 @@
 name: Build IPA
-on: [push, workflow_dispatch]
+
+on:
+  push:
+  workflow_dispatch:
+
 permissions:
   contents: write
+
+# One run per branch at a time. A newer push waits instead of racing the release step.
+concurrency:
+  group: build-ipa-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # Toolchain is pinned so a new Flutter release can't break the build overnight.
+  # To upgrade: change this, push, and check the run is green.
+  FLUTTER_VERSION: 3.50.x
+
 jobs:
-  ipa:
-    runs-on: macos-latest
+  # Fast, cheap Linux job. Catches code errors (missing functions, typos, wrong types) in about a minute,
+  # with a clear message, before any slow macOS time is spent.
+  check:
+    name: Check the code
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
-        with: { channel: stable }
-      - run: flutter create --platforms=ios --project-name briars --org com.briars .
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+      - run: flutter pub get
+      - name: Analyze (any error fails the build)
+        shell: bash
+        run: flutter analyze --no-fatal-infos --no-fatal-warnings 2>&1 | tee analyze.log
+      - name: Test
+        run: flutter test
+      - name: Show the errors in the run summary
+        if: failure()
+        shell: bash
+        run: grep -E '^\s*error ' analyze.log | head -20 | while IFS= read -r l; do echo "::error::${l:0:300}"; done || true
+      - name: Save the package versions used (commit this as pubspec.lock)
+        uses: actions/upload-artifact@v4
+        with:
+          name: pubspec.lock
+          path: pubspec.lock
+          if-no-files-found: ignore
+
+  ipa:
+    name: Build IPA
+    needs: check
+    runs-on: macos-26 # pinned: macos-latest moves to new macOS/Xcode versions on its own
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Create the iOS project
+        run: flutter create --platforms=ios --project-name briars --org com.briars .
+
       - name: Name, background audio, portrait on iPhone, icon
         run: |
+          set -euo pipefail
           P=ios/Runner/Info.plist
           B=/usr/libexec/PlistBuddy
-          $B -c "Set :CFBundleDisplayName Briars Music" $P
-          $B -c "Add :NSPhotoLibraryUsageDescription string Choose a cover photo for your playlists" $P
-          $B -c "Add :UIBackgroundModes array" -c "Add :UIBackgroundModes:0 string audio" $P
-          $B -c "Delete :UISupportedInterfaceOrientations" -c "Add :UISupportedInterfaceOrientations array" -c "Add :UISupportedInterfaceOrientations:0 string UIInterfaceOrientationPortrait" $P
+          # set a text value whether or not the key already exists
+          setp() { "$B" -c "Set :$1 $2" "$P" 2>/dev/null || "$B" -c "Add :$1 string $2" "$P"; }
+          # replace a key with a one-item list
+          setlist() { "$B" -c "Delete :$1" "$P" 2>/dev/null || true; "$B" -c "Add :$1 array" -c "Add :$1:0 string $2" "$P"; }
+          setp CFBundleDisplayName "Briars Music"
+          setp NSPhotoLibraryUsageDescription "Choose a cover photo for your playlists"
+          setlist UIBackgroundModes audio
+          setlist UISupportedInterfaceOrientations UIInterfaceOrientationPortrait
+          test -f icon.png
           for f in ios/Runner/Assets.xcassets/AppIcon.appiconset/*.png; do
             s=$(sips -g pixelWidth "$f" | awk '/pixelWidth/{print $2}')
-            sips -z $s $s icon.png --out "$f" >/dev/null
+            test -n "$s"
+            sips -z "$s" "$s" icon.png --out "$f" >/dev/null
           done
+
       - run: flutter pub get
-      - name: Set up the project (this step may stop at a signing check, which is fine)
-        run: flutter build ios --release --no-codesign --build-name 0.4.${{ github.run_number }} --build-number ${{ github.run_number }} || true
-      - name: Build without any code signing
+
+      - name: Build the app (no code signing)
+        shell: bash
         run: |
-          cd ios
-          xcodebuild -workspace Runner.xcworkspace -scheme Runner -configuration Release -sdk iphoneos \
-            -derivedDataPath "$PWD/../build/xc" -quiet \
-            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" build
-      - run: |
+          set -o pipefail
+          NAME="0.4.${{ github.run_number }}"
+          NUM="${{ github.run_number }}"
+          if flutter build ios --release --no-codesign --build-name "$NAME" --build-number "$NUM" 2>&1 | tee build.log; then
+            echo "APP=build/ios/iphoneos/Runner.app" >> "$GITHUB_ENV"
+          else
+            echo "::warning::flutter build failed, retrying with xcodebuild and signing fully switched off"
+            (cd ios && xcodebuild -workspace Runner.xcworkspace -scheme Runner -configuration Release -sdk iphoneos \
+              -derivedDataPath "$PWD/../build/xc" \
+              CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" DEVELOPMENT_TEAM="" build) 2>&1 | tee xcodebuild.log
+            echo "APP=build/xc/Build/Products/Release-iphoneos/Runner.app" >> "$GITHUB_ENV"
+          fi
+
+      - name: Package the IPA and check it
+        run: |
+          set -euo pipefail
+          test -d "$APP"
           mkdir Payload
-          cp -R build/xc/Build/Products/Release-iphoneos/Runner.app Payload/
+          cp -R "$APP" Payload/
           zip -qry Briars.ipa Payload
+          unzip -tq Briars.ipa
+          PLIST=Payload/Runner.app/Info.plist
+          B=/usr/libexec/PlistBuddy
+          # the SideStore source below promises this id, and the plist edits above must have made it into the app
+          test "$($B -c 'Print :CFBundleIdentifier' "$PLIST")" = "com.briars.briars"
+          $B -c 'Print :UIBackgroundModes' "$PLIST" | grep -q audio
+          echo "Built version $($B -c 'Print :CFBundleShortVersionString' "$PLIST") ($($B -c 'Print :CFBundleVersion' "$PLIST")), $(du -h Briars.ipa | cut -f1)"
+
       - uses: actions/upload-artifact@v4
         with: { name: Briars-IPA, path: Briars.ipa }
+
       - name: Publish for SideStore updates
+        if: github.ref_name == github.event.repository.default_branch
         env:
           GH_TOKEN: ${{ github.token }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           python3 - <<'PY'
           import json, os, datetime
           repo = os.environ['GITHUB_REPOSITORY']
-          v = '0.4.' + os.environ['GITHUB_RUN_NUMBER']
-          base = f'https://github.com/{repo}/releases/download/latest'
-          app = {'name': 'Briars Music', 'bundleIdentifier': 'com.briars.briars', 'developerName': repo.split('/')[0], 'version': v,
-                 'versionDate': datetime.date.today().isoformat(), 'downloadURL': base + '/Briars.ipa', 'size': os.path.getsize('Briars.ipa'),
-                 'localizedDescription': 'YouTube Music client', 'iconURL': f'https://raw.githubusercontent.com/{repo}/main/icon.png'}
-          json.dump({'name': 'Briars', 'identifier': 'com.briars.source', 'apps': [app]}, open('apps.json', 'w'), indent=2)
+          version = '0.4.' + os.environ['GITHUB_RUN_NUMBER']
+          app = {
+              'name': 'Briars Music',
+              'bundleIdentifier': 'com.briars.briars',
+              'developerName': repo.split('/')[0],
+              'version': version,
+              'versionDate': datetime.date.today().isoformat(),
+              'downloadURL': f'https://github.com/{repo}/releases/download/latest/Briars.ipa',
+              'size': os.path.getsize('Briars.ipa'),
+              'localizedDescription': 'YouTube Music client',
+              'iconURL': f"https://raw.githubusercontent.com/{repo}/{os.environ['DEFAULT_BRANCH']}/icon.png",
+          }
+          source = {'name': 'Briars', 'identifier': 'com.briars.source', 'apps': [app]}
+          with open('apps.json', 'w') as f:
+              json.dump(source, f, indent=2)
           PY
           gh release delete latest --yes --cleanup-tag || true
-          gh release create latest Briars.ipa apps.json --title "Latest build" --notes "Briars Music build ${{ github.run_number }}"
+          gh release create latest Briars.ipa apps.json --target "$GITHUB_SHA" --title "Latest build" --notes "Briars Music build ${{ github.run_number }}"
+
+      # If anything above failed, put the real error where `gh run view` shows it, and keep the full logs.
+      - name: Show what went wrong
+        if: failure()
+        shell: bash
+        run: |
+          for f in build.log xcodebuild.log; do
+            [ -f "$f" ] || continue
+            grep -E '(^|[^A-Za-z])[Ee]rror[: (]' "$f" | sort -u | head -15 | while IFS= read -r l; do echo "::error::${l:0:300}"; done || true
+          done
+      - name: Keep the build logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-logs
+          path: "*.log"
+          if-no-files-found: ignore

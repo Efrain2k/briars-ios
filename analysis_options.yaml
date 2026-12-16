@@ -1,0 +1,5 @@
+# Used by `flutter analyze` in CI. `flutter create` leaves an existing file alone.
+analyzer:
+  exclude:
+    - build/**
+    - ios/**

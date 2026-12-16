@@ -1,3 +1,22 @@
-build/
+# Generated on every CI run by `flutter create`, so none of it is committed
 ios/
+.metadata
+*.iml
+README.md.orig
+
+# Build output
+build/
 .dart_tool/
+.flutter-plugins
+.flutter-plugins-dependencies
+Payload/
+*.ipa
+apps.json
+*.log
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+
+# NOTE: pubspec.lock is deliberately NOT ignored. Commit it so every build uses the same package versions.

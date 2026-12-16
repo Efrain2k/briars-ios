@@ -11,13 +11,16 @@ import 'package:youtube_explode_dart/youtube_explode_dart.dart' hide Container;
 import 'ytm.dart';
 
 final yt = YoutubeExplode();
+
+/// Where a song's audio can be fetched, plus the User-Agent it was issued for (if any).
+typedef StreamLink = ({Uri url, String? ua});
 late final Player player;
 const seed = Color(0xFFBBA6EE);
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   await Prefs.load();
-  (await AudioSession.instance).configure(const AudioSessionConfiguration.music());
+  await (await AudioSession.instance).configure(const AudioSessionConfiguration.music());
   player = await AudioService.init(builder: Player.new, config: const AudioServiceConfig());
   runApp(MaterialApp(
     title: 'Briars Music',
@@ -36,7 +39,16 @@ class Prefs {
   static final account = ValueNotifier<String?>(null);
   static final look = ValueNotifier<Map<String, dynamic>>({});
   static final liked = ValueNotifier<List<Track>>([]), recent = ValueNotifier<List<Track>>([]);
-  static List<Track> _read(String k) => (sp.getStringList(k) ?? []).map((s) => Track.fromJson(jsonDecode(s) as Map<String, dynamic>)).toList();
+  static List<Track> _read(String k) {
+    final out = <Track>[];
+    for (final s in sp.getStringList(k) ?? const <String>[]) {
+      try {
+        out.add(Track.fromJson(jsonDecode(s) as Map<String, dynamic>));
+      } catch (_) {} // skip an entry that can't be read instead of crashing at launch
+    }
+    return out;
+  }
+
   static void _save(String k, List<Track> l) => sp.setStringList(k, l.map((t) => jsonEncode(t.toJson())).toList());
   static Future<void> load() async {
     sp = await SharedPreferences.getInstance();
@@ -45,7 +57,9 @@ class Prefs {
       e.value.addListener(() => sp.setBool(e.key, e.value.value));
     }
     account.value = cookie = sp.getString('cookie');
-    look.value = Map<String, dynamic>.from(jsonDecode(sp.getString('look') ?? '{}') as Map);
+    try {
+      look.value = Map<String, dynamic>.from(jsonDecode(sp.getString('look') ?? '{}') as Map);
+    } catch (_) {}
     liked.value = _read('liked');
     recent.value = _read('recent');
   }
@@ -83,7 +97,19 @@ class Player extends BaseAudioHandler with SeekHandler {
     audio.playbackEventStream.listen((_) => _push(), onError: (Object e) => _fail(e));
     audio.playingStream.listen((_) => _push());
     audio.processingStateStream.listen((s) {
-      if (s == ProcessingState.completed) skipToNext();
+      if (s != ProcessingState.completed) return;
+      if (index + 1 < tracks.length) {
+        skipToNext();
+      } else {
+        // end of the queue: stop cleanly instead of leaving the button on "playing"
+        audio.pause();
+        audio.seek(Duration.zero);
+      }
+    });
+    // learn the real length once the stream is loaded, so the lock-screen scrubber is right
+    audio.durationStream.listen((d) {
+      final m = mediaItem.value;
+      if (d != null && m != null && m.duration != d) mediaItem.add(m.copyWith(duration: d));
     });
   }
   final audio = AudioPlayer();
@@ -93,20 +119,33 @@ class Player extends BaseAudioHandler with SeekHandler {
   int index = 0, _load = 0;
   Track? get now => tracks.isEmpty ? null : tracks[index];
 
-  final _links = <String, Future<({Uri url, String? ua})>>{};
-  Future<({Uri url, String? ua})> _link(String id) => _links[id] ??= () async {
-        try {
-          final l = await audioLink(id, saver: Prefs.saver.value);
-          return (url: l.url, ua: l.ua as String?);
-        } catch (first) {
-          try {
-            final m = await yt.videos.streams.getManifest(id, ytClients: [YoutubeApiClient.androidVr, YoutubeApiClient.ios]);
-            return (url: m.audioOnly.where((s) => s.container == StreamContainer.mp4).withHighestBitrate().url, ua: null as String?);
-          } catch (second) {
-            throw '$first | other method: $second';
-          }
-        }
-      }();
+  final _links = <String, ({DateTime at, Future<StreamLink> link})>{};
+
+  /// A playable link for [id]. Links are reused for a while (they expire), and a failure is never kept.
+  Future<StreamLink> _link(String id) {
+    final hit = _links[id];
+    if (hit != null && DateTime.now().difference(hit.at) < const Duration(minutes: 30)) return hit.link;
+    final f = _resolve(id);
+    _links[id] = (at: DateTime.now(), link: f);
+    f.then<void>((_) {}, onError: (Object _) {
+      if (identical(_links[id]?.link, f)) _links.remove(id);
+    });
+    return f;
+  }
+
+  Future<StreamLink> _resolve(String id) async {
+    try {
+      final l = await audioLink(id, saver: Prefs.saver.value);
+      return (url: l.url, ua: l.ua);
+    } catch (first) {
+      try {
+        final m = await yt.videos.streams.getManifest(id, ytClients: [YoutubeApiClient.androidVr, YoutubeApiClient.ios]);
+        return (url: m.audioOnly.where((s) => s.container == StreamContainer.mp4).withHighestBitrate().url, ua: null);
+      } catch (second) {
+        throw '$first | other method: $second';
+      }
+    }
+  }
 
   void _fail(Object e) {
     _links.remove(now?.id);
@@ -128,17 +167,22 @@ class Player extends BaseAudioHandler with SeekHandler {
     Prefs.played(t);
     changed.value++;
     mediaItem.add(MediaItem(id: t.id, title: t.title, artist: t.artist, artUri: Uri.parse(t.art), duration: t.length));
-    try {
-      await audio.pause();
-      final url = await _link(t.id);
-      if (load != _load) return;
-      await audio.setUrl(url.url.toString(), headers: url.ua == null ? null : {'User-Agent': url.ua!});
-      if (load != _load) return;
-      audio.play();
-      // fetch the next link early so it can start while the app is in the background
-      if (i + 1 < tracks.length) _link(tracks[i + 1].id).ignore();
-    } catch (e) {
-      if (load == _load) _fail(e);
+    for (var attempt = 0; attempt < 2; attempt++) {
+      try {
+        await audio.pause();
+        final url = await _link(t.id);
+        if (load != _load) return;
+        await audio.setUrl(url.url.toString(), headers: url.ua == null ? null : {'User-Agent': url.ua!});
+        if (load != _load) return;
+        audio.play();
+        // fetch the next link early so it can start while the app is in the background
+        if (i + 1 < tracks.length) _link(tracks[i + 1].id).ignore();
+        return;
+      } catch (e) {
+        _links.remove(t.id); // the second try asks YouTube for a fresh link
+        if (load != _load) return;
+        if (attempt == 1) _fail(e);
+      }
     }
   }
 
@@ -175,6 +219,17 @@ Widget cover(String url, {double? size, double radius = 16, String? fallback}) =
         errorBuilder: (_, __, ___) => fallback != null
             ? cover(fallback, size: size, radius: 0)
             : Container(width: size, height: size, color: const Color(0xFF2B2440), child: const Icon(Icons.music_note))));
+
+final _schemes = <String, Future<ColorScheme>>{};
+
+/// Colours picked from a cover. Cached per picture so it isn't decoded again on every rebuild.
+Future<ColorScheme> coverScheme(String url) {
+  final f = _schemes[url] ??= ColorScheme.fromImageProvider(provider: NetworkImage(url), brightness: Brightness.dark);
+  f.then<void>((_) {}, onError: (Object _) {
+    _schemes.remove(url);
+  });
+  return f;
+}
 
 Widget trackList(List<Track> list, {bool queue = false, Widget? header}) => ListenableBuilder(
     listenable: player.changed,
@@ -249,35 +304,52 @@ class _ShellState extends State<Shell> {
   List<Shelf> shelves = [];
   List<Coll> mine = [];
   String? problem;
+  int _gen = 0; // lets a newer refresh win over an older, slower one
+
+  void _showError() {
+    final e = player.error.value;
+    if (e != null && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e)));
+  }
 
   @override
   void initState() {
     super.initState();
     _load();
     Prefs.account.addListener(_load);
-    player.error.addListener(() {
-      final e = player.error.value;
-      if (e != null && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e)));
-    });
+    player.error.addListener(_showError);
+  }
+
+  @override
+  void dispose() {
+    Prefs.account.removeListener(_load);
+    player.error.removeListener(_showError);
+    super.dispose();
   }
 
   Future<void> _load() async {
-    setState(() => problem = null);
+    final gen = ++_gen;
+    if (mounted) setState(() => problem = null);
     try {
-      var found = parseShelves(await browse('FEmusic_home'));
+      var found = <Shelf>[];
+      try {
+        found = parseShelves(await browse('FEmusic_home'));
+      } catch (_) {} // fall back to plain searches below
       if (found.isEmpty) found = [Shelf('Quick picks', await searchSongs('popular songs')), Shelf('Chill', await searchSongs('chill vibes'))];
       var lib = <Coll>[];
       if (Prefs.account.value != null) {
-        lib = [Coll('VLLM', 'Liked songs', 'Playlist', ''), ...parseColls(await browse('FEmusic_liked_playlists'))];
+        lib = [Coll('VLLM', 'Liked songs', 'Playlist', '')];
+        try {
+          lib += parseColls(await browse('FEmusic_liked_playlists')).where((c) => c.id != 'VLLM').toList();
+        } catch (_) {} // the home page is still useful without the playlist list
       }
-      if (mounted) {
+      if (mounted && gen == _gen) {
         setState(() {
           shelves = found;
           mine = lib;
         });
       }
     } catch (e) {
-      if (mounted) setState(() => problem = '$e');
+      if (mounted && gen == _gen) setState(() => problem = '$e');
     }
   }
 
@@ -399,6 +471,12 @@ class _SearchPageState extends State<SearchPage> {
     if (widget.query != null) go(widget.query!);
   }
 
+  @override
+  void dispose() {
+    ctl.dispose();
+    super.dispose();
+  }
+
   Future<void> go(String q) async {
     if (q.trim().isEmpty) return;
     setState(() {
@@ -457,7 +535,7 @@ class SettingsPage extends StatelessWidget {
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Cleared')));
         }),
         group('About'),
-        const ListTile(title: Text('Briars Music'), subtitle: Text('Version 0.4.0 · for iPhone and iPad')),
+        const ListTile(title: Text('Briars Music'), subtitle: Text('YouTube Music client for iPhone and iPad')),
       ]),
     );
   }
@@ -524,7 +602,7 @@ class NowPlaying extends StatelessWidget {
       builder: (context, _) {
         final t = player.now!;
         return FutureBuilder<ColorScheme>(
-            future: Prefs.tint.value ? ColorScheme.fromImageProvider(provider: NetworkImage(t.art), brightness: Brightness.dark) : null,
+            future: Prefs.tint.value ? coverScheme(t.art) : null,
             builder: (context, snap) {
               final c = snap.data ?? Theme.of(context).colorScheme;
               return Theme(
@@ -576,9 +654,9 @@ class _WavySeekState extends State<WavySeek> {
       stream: player.audio.positionStream,
       builder: (context, snap) {
         final total = player.audio.duration ?? player.now?.length ?? Duration.zero;
-        final at = drag ?? (total.inMilliseconds == 0 ? 0 : ((snap.data ?? Duration.zero).inMilliseconds / total.inMilliseconds).clamp(0.0, 1.0));
+        final double at = drag ?? (total.inMilliseconds == 0 ? 0.0 : ((snap.data ?? Duration.zero).inMilliseconds / total.inMilliseconds).clamp(0.0, 1.0).toDouble());
         return LayoutBuilder(builder: (context, box) {
-          void move(double x) => setState(() => drag = (x / box.maxWidth).clamp(0.0, 1.0));
+          void move(double x) => setState(() => drag = (x / box.maxWidth).clamp(0.0, 1.0).toDouble());
           void done() {
             if (drag != null) player.seek(total * drag!);
             setState(() => drag = null);
@@ -653,7 +731,7 @@ class PlaylistPage extends StatefulWidget {
 class _PlaylistPageState extends State<PlaylistPage> {
   List<Track>? tracks;
   String? err;
-  late final Future<ColorScheme> auto = ColorScheme.fromImageProvider(provider: NetworkImage(widget.c.art), brightness: Brightness.dark);
+  late final Future<ColorScheme>? auto = widget.c.art.isEmpty ? null : coverScheme(widget.c.art);
 
   @override
   void initState() {
@@ -735,6 +813,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
                           const SizedBox(height: 14),
                           if (tracks == null && err == null) const Padding(padding: EdgeInsets.all(8), child: Loader(size: 36)),
                           if (err != null) Text(err!, maxLines: 3),
+                          if (tracks != null && tracks!.isEmpty && err == null) const Text('No songs here yet.', style: TextStyle(color: Colors.white60)),
                           if (list.isNotEmpty)
                             Row(mainAxisAlignment: MainAxisAlignment.center, children: [
                               FilledButton.icon(onPressed: () => player.start(list, 0), icon: const Icon(Icons.play_arrow), label: const Text('Play')),
