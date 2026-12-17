@@ -1,4 +1,6 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:isolate';
 import 'package:crypto/crypto.dart';
 import 'package:http/http.dart' as http;
 
@@ -33,13 +35,26 @@ Map<String, String> _auth() {
 class Coll {
   Coll(this.id, this.title, this.sub, this.art);
   final String id, title, sub, art;
+  Map<String, dynamic> toJson() => {'id': id, 't': title, 's': sub, 'a': art};
+  factory Coll.fromJson(Map<String, dynamic> j) => Coll(j['id'] as String, j['t'] as String, j['s'] as String, j['a'] as String);
 }
 
 class Shelf {
   Shelf(this.title, this.items);
   final String title;
   final List<Object> items; // Track or Coll
+  Map<String, dynamic> toJson() => {
+        'title': title,
+        'items': [for (final o in items) o is Track ? {'k': 't', ...o.toJson()} : {'k': 'c', ...(o as Coll).toJson()}]
+      };
+  factory Shelf.fromJson(Map<String, dynamic> j) => Shelf(j['title'] as String, [
+        for (final e in j['items'] as List)
+          if ((e as Map<String, dynamic>)['k'] == 't') Track.fromJson(e) else Coll.fromJson(e)
+      ]);
 }
+
+/// Where a song's audio can be fetched: the link, the User-Agent it was issued for ('' = none) and which client got it.
+typedef StreamLink = ({Uri url, String ua, String via});
 
 const _web = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15';
 
@@ -62,6 +77,17 @@ Future<dynamic> _post(String url, Map<String, dynamic> body, Map<String, String>
       .timeout(const Duration(seconds: 15));
   if (r.statusCode != 200) throw 'YouTube answered ${r.statusCode}';
   return jsonDecode(utf8.decode(r.bodyBytes));
+}
+
+/// Like [_post], but the (often huge) JSON is decoded and turned into objects on a background isolate,
+/// so the app never freezes while a big home page or playlist is being read.
+Future<T> _postParse<T>(String url, Map<String, dynamic> body, Map<String, String> headers, T Function(dynamic json) parse) async {
+  final r = await http
+      .post(Uri.parse(url), headers: {'Content-Type': 'application/json', ...headers}, body: jsonEncode(body))
+      .timeout(const Duration(seconds: 20));
+  if (r.statusCode != 200) throw 'YouTube answered ${r.statusCode}';
+  final bytes = r.bodyBytes;
+  return Isolate.run(() => parse(jsonDecode(utf8.decode(bytes))));
 }
 
 // ---------------------------------------------------------------- small helpers for YouTube's JSON
@@ -99,15 +125,15 @@ Future<List<Track>> searchSongs(String q) async {
   Object? lastError;
   for (final params in <String?>[_songsFilter, null]) {
     try {
-      final j = await _post(
+      final out = await _postParse(
           '$_origin/youtubei/v1/search?prettyPrint=false',
           {
             'context': _webContext(),
             'query': q.trim(),
             if (params != null) 'params': params,
           },
-          _webHeaders());
-      final out = parseTracks(j);
+          _webHeaders(),
+          parseTracks);
       if (out.isNotEmpty) return out;
       lastError = null;
     } catch (e) {
@@ -183,21 +209,33 @@ Track? _item(Map r, [String? fallback]) {
 /// Opens a YouTube Music page, e.g. `FEmusic_home`, `FEmusic_liked_playlists`, `VLLM` or a playlist/album id.
 Future<dynamic> browse(String id) => _post('$_origin/youtubei/v1/browse?prettyPrint=false', {'context': _webContext(), 'browseId': id}, _webHeaders());
 
+Future<T> _browseParse<T>(String id, T Function(dynamic json) parse) =>
+    _postParse('$_origin/youtubei/v1/browse?prettyPrint=false', {'context': _webContext(), 'browseId': id}, _webHeaders(), parse);
+
+/// The rows of the home page ("Quick picks", "Albums for you", ...).
+Future<List<Shelf>> homeShelves() => _browseParse('FEmusic_home', parseShelves);
+
+/// Your playlists and albums (needs sign-in).
+Future<List<Coll>> libraryColls() => _browseParse('FEmusic_liked_playlists', parseColls);
+
+({List<Track> tracks, String? token}) _page(dynamic j, String art) => (tracks: parseTracks(j, art), token: _token(j));
+
 /// All songs on a playlist or album page, following "load more" links for long ones.
 /// [art] is used for songs that carry no picture of their own (album tracks).
 Future<List<Track>> playlistTracks(String id, [String art = '']) async {
-  var j = await browse(id);
-  final out = parseTracks(j, art);
-  for (var page = 0; page < 8; page++) {
-    final t = _token(j);
-    if (t == null) break;
+  var page = await _browseParse(id, (j) => _page(j, art));
+  final out = [...page.tracks];
+  for (var n = 0; n < 8 && page.token != null; n++) {
+    final t = page.token!;
     try {
-      j = await _post('$_origin/youtubei/v1/browse?ctoken=$t&continuation=$t&type=next&prettyPrint=false', {'context': _webContext(), 'continuation': t}, _webHeaders());
+      page = await _postParse('$_origin/youtubei/v1/browse?ctoken=$t&continuation=$t&type=next&prettyPrint=false', {'context': _webContext(), 'continuation': t}, _webHeaders(), (j) => _page(j, art));
     } catch (_) {
       break; // keep what we already have
     }
     final before = out.length;
-    _walk(j, out, art);
+    for (final x in page.tracks) {
+      if (!out.any((o) => o.id == x.id)) out.add(x);
+    }
     if (out.length == before) break;
   }
   return out;
@@ -313,53 +351,104 @@ Object? _twoRow(Map r) {
 
 // ---------------------------------------------------------------- audio
 
-const _clients = <Map<String, Object>>[
-  {
-    'ctx': {'clientName': 'ANDROID_VR', 'clientVersion': '1.60.19', 'deviceMake': 'Oculus', 'deviceModel': 'Quest 3', 'androidSdkVersion': 32, 'osName': 'Android', 'osVersion': '12L', 'hl': 'en', 'gl': 'US'},
-    'ua': 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
-    'id': '28'
-  },
-  {
-    'ctx': {'clientName': 'IOS', 'clientVersion': '20.10.4', 'deviceMake': 'Apple', 'deviceModel': 'iPhone16,2', 'osName': 'iPhone', 'osVersion': '18.3.2.22D82', 'hl': 'en', 'gl': 'US'},
-    'ua': 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
-    'id': '5'
-  },
+/// A way of asking YouTube for a song. YouTube now demands a "proof of origin" token for the Android/iOS clients
+/// (their links answer 403), but not for these first two, which is why they come first. Values mirror yt-dlp's
+/// client table (yt_dlp/extractor/youtube/_base.py).
+class _Client {
+  const _Client(this.key, this.id, this.version, this.ua, this.fields);
+  final String key, id, version, ua;
+  final Map<String, Object> fields;
+}
+
+const _clients = <_Client>[
+  _Client('visionos', '101', '1.02', 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+      {'clientName': 'VISIONOS', 'deviceMake': 'Apple', 'deviceModel': 'RealityDevice17,1', 'osName': 'visionOS', 'osVersion': '26.5.23O471'}),
+  _Client('ios_producer', '92', '0.147.945', 'com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+      {'clientName': 'IOS_PRODUCER', 'deviceMake': 'Apple', 'deviceModel': 'iPhone16,2', 'osName': 'iPhone', 'osVersion': '18.3.2.22D82'}),
+  _Client('android_vr', '28', '1.65.10', 'com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip',
+      {'clientName': 'ANDROID_VR', 'deviceMake': 'Oculus', 'deviceModel': 'Quest 3', 'androidSdkVersion': 32, 'osName': 'Android', 'osVersion': '12L'}),
+  _Client('ios', '5', '21.26.4', 'com.google.ios.youtube/21.26.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+      {'clientName': 'IOS', 'deviceMake': 'Apple', 'deviceModel': 'iPhone16,2', 'osName': 'iPhone', 'osVersion': '18.3.2.22D82'}),
 ];
 
+Map<String, String> _mediaHeaders(String ua) => {if (ua.isNotEmpty) 'User-Agent': ua};
+
+/// True when the first bytes of [url] can really be fetched (YouTube answers 403 for links it won't serve).
 Future<bool> _reachable(String url, String ua) async {
   try {
-    final r = await http.get(Uri.parse(url), headers: {'User-Agent': ua, 'Range': 'bytes=0-1'}).timeout(const Duration(seconds: 8));
-    return r.statusCode == 200 || r.statusCode == 206;
+    final r = await http.get(Uri.parse(url), headers: {..._mediaHeaders(ua), 'Range': 'bytes=0-1023'}).timeout(const Duration(seconds: 8));
+    return (r.statusCode == 200 || r.statusCode == 206) && r.bodyBytes.isNotEmpty;
   } catch (_) {
     return false;
   }
 }
 
 /// A direct audio link that iOS can play, checked before use, plus the User-Agent it was issued for.
-Future<({Uri url, String ua})> audioLink(String id, {required bool saver}) async {
+Future<StreamLink> audioLink(String id, {required bool saver}) async {
   final why = <String>[];
+  String? visitor;
   for (final c in _clients) {
-    final ctx = c['ctx'] as Map<String, Object>;
-    final name = ctx['clientName'] as String, ua = c['ua'] as String;
     try {
+      final client = {...c.fields, 'clientVersion': c.version, 'userAgent': c.ua, 'hl': 'en', 'timeZone': 'UTC', 'utcOffsetMinutes': 0, if (visitor != null) 'visitorData': visitor};
       final j = await _post(
           'https://www.youtube.com/youtubei/v1/player?prettyPrint=false',
-          {'context': {'client': ctx}, 'videoId': id, 'contentCheckOk': true, 'racyCheckOk': true},
-          {'User-Agent': ua, 'X-YouTube-Client-Name': c['id'] as String, 'X-YouTube-Client-Version': ctx['clientVersion'] as String});
+          {
+            'context': {'client': client},
+            'videoId': id,
+            'playbackContext': {
+              'contentPlaybackContext': {'html5Preference': 'HTML5_PREF_WANTS'}
+            },
+            'contentCheckOk': true,
+            'racyCheckOk': true,
+          },
+          {'User-Agent': c.ua, 'Origin': 'https://www.youtube.com', 'X-YouTube-Client-Name': c.id, 'X-YouTube-Client-Version': c.version, if (visitor != null) 'X-Goog-Visitor-Id': visitor});
+      visitor ??= j['responseContext']?['visitorData'] as String?;
       final f = ((j['streamingData']?['adaptiveFormats'] as List?) ?? [])
           .where((x) => '${x['mimeType']}'.startsWith('audio/mp4') && x['url'] != null)
           .toList()
         ..sort((a, b) => ((a['bitrate'] as num?) ?? 0).compareTo((b['bitrate'] as num?) ?? 0));
       // try at most three candidates: each check can take a few seconds when YouTube refuses
       for (final x in (saver ? f : f.reversed).take(3)) {
-        if (await _reachable(x['url'] as String, ua)) return (url: Uri.parse(x['url'] as String), ua: ua);
+        if (await _reachable(x['url'] as String, c.ua)) return (url: Uri.parse(x['url'] as String), ua: c.ua, via: c.key);
       }
       final hls = j['streamingData']?['hlsManifestUrl'] as String?;
-      if (hls != null) return (url: Uri.parse(hls), ua: ua);
-      why.add('$name: ${f.isEmpty ? (j['playabilityStatus']?['reason'] ?? j['playabilityStatus']?['status'] ?? 'no audio') : 'links refused'}');
+      if (hls != null) return (url: Uri.parse(hls), ua: c.ua, via: '${c.key}/hls');
+      why.add('${c.key}: ${f.isEmpty ? (j['playabilityStatus']?['reason'] ?? j['playabilityStatus']?['status'] ?? 'no audio') : 'links refused (403)'}');
     } catch (e) {
-      why.add('$name: $e');
+      why.add('${c.key}: $e');
     }
   }
   throw why.join(' | ');
+}
+
+/// Downloads a song in 1 MB pieces (YouTube refuses one giant request) and saves it to [out].
+/// Playing from a local file sidesteps every streaming quirk of the iOS player.
+Future<void> downloadAudio(Uri url, String ua, File out) async {
+  final part = File('${out.path}.part');
+  final sink = part.openWrite();
+  try {
+    var start = 0;
+    int? total;
+    while (total == null || start < total) {
+      final r = await http.get(url, headers: {..._mediaHeaders(ua), 'Range': 'bytes=$start-${start + (1 << 20) - 1}'}).timeout(const Duration(seconds: 25));
+      if (r.statusCode != 200 && r.statusCode != 206) throw 'download refused (${r.statusCode})';
+      if (r.bodyBytes.isEmpty) break;
+      sink.add(r.bodyBytes);
+      start += r.bodyBytes.length;
+      if (r.statusCode == 200) break; // the server ignored the range and sent everything at once
+      final m = RegExp(r'/(\d+)\s*$').firstMatch(r.headers['content-range'] ?? '');
+      if (m == null) break;
+      total = int.parse(m.group(1)!);
+    }
+    await sink.close();
+  } catch (_) {
+    await sink.close().catchError((Object _) {});
+    if (part.existsSync()) part.deleteSync();
+    rethrow;
+  }
+  if (part.lengthSync() < 2048) {
+    part.deleteSync();
+    throw 'download was empty';
+  }
+  part.renameSync(out.path);
 }

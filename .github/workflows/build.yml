@@ -76,6 +76,9 @@ jobs:
           setp CFBundleDisplayName "Briars Music"
           setp NSPhotoLibraryUsageDescription "Choose a cover photo for your playlists"
           setlist UIBackgroundModes audio
+          # lets the audio player talk to its own on-device helper without loosening security for the internet
+          "$B" -c "Delete :NSAppTransportSecurity" "$P" 2>/dev/null || true
+          "$B" -c "Add :NSAppTransportSecurity dict" -c "Add :NSAppTransportSecurity:NSAllowsLocalNetworking bool true" "$P"
           setlist UISupportedInterfaceOrientations UIInterfaceOrientationPortrait
           test -f icon.png
           for f in ios/Runner/Assets.xcassets/AppIcon.appiconset/*.png; do
@@ -115,6 +118,7 @@ jobs:
           # the SideStore source below promises this id, and the plist edits above must have made it into the app
           test "$($B -c 'Print :CFBundleIdentifier' "$PLIST")" = "com.briars.briars"
           $B -c 'Print :UIBackgroundModes' "$PLIST" | grep -q audio
+          $B -c 'Print :NSAppTransportSecurity:NSAllowsLocalNetworking' "$PLIST" | grep -q true
           echo "Built version $($B -c 'Print :CFBundleShortVersionString' "$PLIST") ($($B -c 'Print :CFBundleVersion' "$PLIST")), $(du -h Briars.ipa | cut -f1)"
 
       - uses: actions/upload-artifact@v4

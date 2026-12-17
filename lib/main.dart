@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io' as io;
 import 'dart:math' as math;
 import 'package:audio_service/audio_service.dart';
 import 'package:audio_session/audio_session.dart';
@@ -6,31 +7,49 @@ import 'package:flutter/material.dart';
 import 'package:flutter_inappwebview/flutter_inappwebview.dart' show CookieManager, InAppWebView, InAppWebViewSettings, URLRequest, WebUri;
 import 'package:image_picker/image_picker.dart';
 import 'package:just_audio/just_audio.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:youtube_explode_dart/youtube_explode_dart.dart' hide Container;
+import 'disk.dart';
 import 'ytm.dart';
 
 final yt = YoutubeExplode();
 
-/// Where a song's audio can be fetched, plus the User-Agent it was issued for (if any).
-typedef StreamLink = ({Uri url, String? ua});
 late final Player player;
 const seed = Color(0xFFBBA6EE);
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
-  await Prefs.load();
-  await (await AudioSession.instance).configure(const AudioSessionConfiguration.music());
+  // these don't depend on each other, so start them together
+  await Future.wait([Prefs.load(), _openDisk(), _configureAudioSession()]);
   player = await AudioService.init(builder: Player.new, config: const AudioServiceConfig());
   runApp(MaterialApp(
     title: 'Briars Music',
     debugShowCheckedModeBanner: false,
     theme: ThemeData(colorSchemeSeed: seed, brightness: Brightness.dark, scaffoldBackgroundColor: Colors.transparent),
-    builder: (context, child) => DecoratedBox(
-        decoration: const BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Color(0xFF251946), Color(0xFF130F20)])),
-        child: child),
     home: const Shell(),
   ));
+}
+
+Future<void> _openDisk() async {
+  try {
+    await Disk.init(await getApplicationSupportDirectory());
+  } catch (e) {
+    debugPrint('offline storage unavailable: $e'); // the app still works, it just can't save covers and lists
+  }
+}
+
+Future<void> _configureAudioSession() async => (await AudioSession.instance).configure(const AudioSessionConfiguration.music());
+
+/// Every page sits on its own solid gradient. Pages are transparent by design, so without this the page underneath
+/// shows through while a new one slides in (and for as long as the new one is slow to draw).
+class Backdrop extends StatelessWidget {
+  const Backdrop({super.key, required this.child});
+  final Widget child;
+  @override
+  Widget build(BuildContext context) => DecoratedBox(
+      decoration: const BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Color(0xFF251946), Color(0xFF130F20)])),
+      child: child);
 }
 
 class Prefs {
@@ -112,7 +131,8 @@ class Player extends BaseAudioHandler with SeekHandler {
       if (d != null && m != null && m.duration != d) mediaItem.add(m.copyWith(duration: d));
     });
   }
-  final audio = AudioPlayer();
+  // Headers go straight to the system player. The default routes them through a local web server that iOS blocks.
+  final audio = AudioPlayer(useProxyForRequestHeaders: false);
   final changed = ValueNotifier(0);
   final error = ValueNotifier<String?>(null);
   List<Track> tracks = [];
@@ -135,14 +155,13 @@ class Player extends BaseAudioHandler with SeekHandler {
 
   Future<StreamLink> _resolve(String id) async {
     try {
-      final l = await audioLink(id, saver: Prefs.saver.value);
-      return (url: l.url, ua: l.ua);
+      return await audioLink(id, saver: Prefs.saver.value);
     } catch (first) {
       try {
-        final m = await yt.videos.streams.getManifest(id, ytClients: [YoutubeApiClient.androidVr, YoutubeApiClient.ios]);
-        return (url: m.audioOnly.where((s) => s.container == StreamContainer.mp4).withHighestBitrate().url, ua: null);
+        final m = await yt.videos.streams.getManifest(id).timeout(const Duration(seconds: 20));
+        return (url: m.audioOnly.where((s) => s.container == StreamContainer.mp4).withHighestBitrate().url, ua: '', via: 'youtube_explode');
       } catch (second) {
-        throw '$first | other method: $second';
+        throw '$first | youtube_explode: $second';
       }
     }
   }
@@ -150,13 +169,20 @@ class Player extends BaseAudioHandler with SeekHandler {
   void _fail(Object e) {
     _links.remove(now?.id);
     final why = '$e'.replaceAll('\n', ' ');
-    error.value = 'Couldn’t play: ${why.length > 150 ? why.substring(0, 150) : why}';
+    error.value = 'Couldn’t play: ${why.length > 260 ? why.substring(0, 260) : why}';
     debugPrint('$e');
   }
 
   Future<void> start(List<Track> list, int i) {
     tracks = List.of(list);
     return jump(i);
+  }
+
+  /// The picture for the lock screen: the saved file when we have one (works offline), else the web address.
+  Uri? _artUri(Track t) {
+    final f = Disk.cachedCover(t.bigArt) ?? Disk.cachedCover(t.art);
+    if (f != null) return f.uri;
+    return t.art.isEmpty ? null : Uri.parse(t.art);
   }
 
   Future<void> jump(int i) async {
@@ -166,24 +192,39 @@ class Player extends BaseAudioHandler with SeekHandler {
     error.value = null;
     Prefs.played(t);
     changed.value++;
-    mediaItem.add(MediaItem(id: t.id, title: t.title, artist: t.artist, artUri: Uri.parse(t.art), duration: t.length));
-    for (var attempt = 0; attempt < 2; attempt++) {
+    mediaItem.add(MediaItem(id: t.id, title: t.title, artist: t.artist, artUri: _artUri(t), duration: t.length));
+
+    final StreamLink link;
+    try {
+      await audio.pause();
+      link = await _link(t.id);
+    } catch (e) {
+      if (load == _load) _fail(e);
+      return;
+    }
+    if (load != _load) return;
+
+    try {
+      // 1st try: let the system player stream it
+      await audio.setUrl(link.url.toString(), headers: link.ua.isEmpty ? null : {'User-Agent': link.ua});
+    } catch (streamError) {
+      if (load != _load) return;
+      debugPrint('streaming failed ($streamError), downloading the song instead');
       try {
-        await audio.pause();
-        final url = await _link(t.id);
+        // 2nd try: download the song ourselves and play the file, which avoids every streaming quirk
+        final file = await Disk.song(t.id, link.url, link.ua);
         if (load != _load) return;
-        await audio.setUrl(url.url.toString(), headers: url.ua == null ? null : {'User-Agent': url.ua!});
-        if (load != _load) return;
-        audio.play();
-        // fetch the next link early so it can start while the app is in the background
-        if (i + 1 < tracks.length) _link(tracks[i + 1].id).ignore();
+        await audio.setFilePath(file.path);
+      } catch (downloadError) {
+        _links.remove(t.id); // next time ask YouTube for a fresh link
+        if (load == _load) _fail('$downloadError (streaming said: $streamError; link from ${link.via})');
         return;
-      } catch (e) {
-        _links.remove(t.id); // the second try asks YouTube for a fresh link
-        if (load != _load) return;
-        if (attempt == 1) _fail(e);
       }
     }
+    if (load != _load) return;
+    audio.play();
+    // fetch the next link early so it can start while the app is in the background
+    if (i + 1 < tracks.length) _link(tracks[i + 1].id).ignore();
   }
 
   void _push() => playbackState.add(PlaybackState(
@@ -213,18 +254,68 @@ class Player extends BaseAudioHandler with SeekHandler {
   }
 }
 
-Widget cover(String url, {double? size, double radius = 16, String? fallback}) => ClipRRect(
-    borderRadius: BorderRadius.circular(radius),
-    child: Image.network(url, width: size, height: size, fit: BoxFit.cover,
-        errorBuilder: (_, __, ___) => fallback != null
-            ? cover(fallback, size: size, radius: 0)
-            : Container(width: size, height: size, color: const Color(0xFF2B2440), child: const Icon(Icons.music_note))));
+/// A cover picture that is saved on the phone the first time it is shown, so it appears instantly afterwards and offline.
+Widget cover(String url, {double? size, double radius = 16, String? fallback}) => CachedCover(url, size: size, radius: radius, fallback: fallback);
+
+class CachedCover extends StatefulWidget {
+  const CachedCover(this.url, {super.key, this.size, this.radius = 16, this.fallback});
+  final String url;
+  final double? size;
+  final double radius;
+  final String? fallback; // a smaller picture to show while (or instead of) loading the real one
+  @override
+  State<CachedCover> createState() => _CachedCoverState();
+}
+
+class _CachedCoverState extends State<CachedCover> {
+  io.File? file;
+
+  @override
+  void initState() {
+    super.initState();
+    _find();
+  }
+
+  @override
+  void didUpdateWidget(CachedCover old) {
+    super.didUpdateWidget(old);
+    if (old.url != widget.url) _find();
+  }
+
+  void _find() {
+    final want = widget.url;
+    final exact = Disk.cachedCover(want);
+    file = exact ?? (widget.fallback == null ? null : Disk.cachedCover(widget.fallback!));
+    if (exact != null) return;
+    Disk.cover(want).then((f) {
+      if (f != null && mounted && widget.url == want) setState(() => file = f);
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    const blank = ColoredBox(color: Color(0xFF2B2440), child: Center(child: Icon(Icons.music_note, color: Colors.white24)));
+    final f = file;
+    final px = widget.size == null ? null : (widget.size! * MediaQuery.devicePixelRatioOf(context)).round();
+    return ClipRRect(
+        borderRadius: BorderRadius.circular(widget.radius),
+        child: SizedBox(
+            width: widget.size,
+            height: widget.size,
+            // decode at the size it is shown, not at full size: much lighter on memory and faster to scroll
+            child: f == null ? blank : Image.file(f, fit: BoxFit.cover, cacheWidth: px, gaplessPlayback: true, errorBuilder: (_, __, ___) => blank)));
+  }
+}
 
 final _schemes = <String, Future<ColorScheme>>{};
 
-/// Colours picked from a cover. Cached per picture so it isn't decoded again on every rebuild.
+/// Colours picked from a cover (from the saved copy, so it works offline). Cached per picture.
 Future<ColorScheme> coverScheme(String url) {
-  final f = _schemes[url] ??= ColorScheme.fromImageProvider(provider: NetworkImage(url), brightness: Brightness.dark);
+  final f = _schemes[url] ??= () async {
+    final file = Disk.cachedCover(url) ?? await Disk.cover(url);
+    if (file == null) throw 'cover not available';
+    return ColorScheme.fromImageProvider(provider: FileImage(file), brightness: Brightness.dark);
+  }();
   f.then<void>((_) {}, onError: (Object _) {
     _schemes.remove(url);
   });
@@ -304,11 +395,14 @@ class _ShellState extends State<Shell> {
   List<Shelf> shelves = [];
   List<Coll> mine = [];
   String? problem;
+  bool offline = false; // we're showing saved music because the network failed
   int _gen = 0; // lets a newer refresh win over an older, slower one
+
+  String get _homeKey => Prefs.account.value == null ? 'home-out' : 'home-in';
 
   void _showError() {
     final e = player.error.value;
-    if (e != null && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e)));
+    if (e != null && mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(e), duration: const Duration(seconds: 10), showCloseIcon: true));
   }
 
   @override
@@ -326,30 +420,65 @@ class _ShellState extends State<Shell> {
     super.dispose();
   }
 
-  Future<void> _load() async {
+  /// What was saved last time, so the screen is full immediately and works offline.
+  Future<void> _showSaved(int gen, bool signed) async {
+    try {
+      final h = await Disk.readJson(_homeKey);
+      final l = signed ? await Disk.readJson('library') : null;
+      if (!mounted || gen != _gen) return;
+      final sh = h is List ? [for (final e in h) Shelf.fromJson(e as Map<String, dynamic>)] : <Shelf>[];
+      final co = l is List ? [for (final e in l) Coll.fromJson(e as Map<String, dynamic>)] : <Coll>[];
+      setState(() {
+        shelves = sh;
+        mine = co;
+      });
+    } catch (_) {} // a damaged save is just ignored
+  }
+
+  /// Shows the saved page at once (unless [showSaved] is false, as when pulling to refresh), then fetches a fresh one.
+  Future<void> _load([bool showSaved = true]) async {
     final gen = ++_gen;
-    if (mounted) setState(() => problem = null);
+    final signed = Prefs.account.value != null;
+    final key = _homeKey;
+    if (showSaved) await _showSaved(gen, signed);
+    if (!mounted || gen != _gen) return;
+    setState(() => problem = null);
     try {
       var found = <Shelf>[];
       try {
-        found = parseShelves(await browse('FEmusic_home'));
+        found = await homeShelves();
       } catch (_) {} // fall back to plain searches below
       if (found.isEmpty) found = [Shelf('Quick picks', await searchSongs('popular songs')), Shelf('Chill', await searchSongs('chill vibes'))];
       var lib = <Coll>[];
-      if (Prefs.account.value != null) {
-        lib = [Coll('VLLM', 'Liked songs', 'Playlist', '')];
+      if (signed) {
+        lib = mine.isNotEmpty ? mine : [Coll('VLLM', 'Liked songs', 'Playlist', '')];
         try {
-          lib += parseColls(await browse('FEmusic_liked_playlists')).where((c) => c.id != 'VLLM').toList();
-        } catch (_) {} // the home page is still useful without the playlist list
+          lib = [Coll('VLLM', 'Liked songs', 'Playlist', ''), ...(await libraryColls()).where((c) => c.id != 'VLLM')];
+          Disk.writeJson('library', [for (final c in lib) c.toJson()]);
+        } catch (_) {} // the home page is still useful without the playlist list; keep the saved one
       }
-      if (mounted && gen == _gen) {
-        setState(() {
-          shelves = found;
-          mine = lib;
-        });
-      }
+      if (!mounted || gen != _gen) return;
+      setState(() {
+        shelves = found;
+        mine = lib;
+        offline = false;
+      });
+      Disk.writeJson(key, [for (final sh in found) sh.toJson()]);
+      // save the pictures in the background so they are there offline
+      Disk.prefetch([
+        for (final sh in found)
+          for (final o in sh.items) o is Track ? o.art : (o as Coll).art,
+        for (final c in lib) c.art,
+      ]);
     } catch (e) {
-      if (mounted && gen == _gen) setState(() => problem = '$e');
+      if (!mounted || gen != _gen) return;
+      setState(() {
+        if (shelves.isEmpty) {
+          problem = '$e';
+        } else {
+          offline = true;
+        }
+      });
     }
   }
 
@@ -374,53 +503,56 @@ class _ShellState extends State<Shell> {
         IconButton(onPressed: () => open(const SettingsPage()), icon: const Icon(Icons.settings_outlined), style: IconButton.styleFrom(backgroundColor: const Color(0xFF2B2440).withValues(alpha: 0.8))),
       ]));
 
-  Widget page() => switch (tab) {
-        0 => RefreshIndicator(
-            onRefresh: _load,
-            child: ListView(children: [
-              heading(greeting),
-              if (problem != null)
-                ListTile(
-                    title: const Text('Couldn’t load music'),
-                    subtitle: Text(problem!, maxLines: 3, overflow: TextOverflow.ellipsis),
-                    trailing: TextButton(onPressed: _load, child: const Text('Retry'))),
-              if (problem == null && shelves.isEmpty) const Padding(padding: EdgeInsets.all(24), child: Center(child: Loader())),
-              if (Prefs.account.value == null) Card(margin: const EdgeInsets.fromLTRB(16, 4, 16, 4), color: const Color(0xFF2E2547), child: ListTile(leading: const Icon(Icons.account_circle_outlined), title: const Text('Sign in for your playlists and recommendations'), trailing: const Icon(Icons.chevron_right), onTap: () => open(const SignInPage()))),
-              for (final sh in shelves) shelf(context, sh.title, sh.items),
-              const SizedBox(height: 12),
+  Widget get homeTab => RefreshIndicator(
+      onRefresh: () => _load(false),
+      child: ListView(physics: const AlwaysScrollableScrollPhysics(), children: [
+        heading(greeting),
+        if (offline) const ListTile(leading: Icon(Icons.cloud_off_outlined), title: Text('You’re offline'), subtitle: Text('Showing what was saved last time.')),
+        if (problem != null)
+          ListTile(
+              title: const Text('Couldn’t load music'),
+              subtitle: Text(problem!, maxLines: 3, overflow: TextOverflow.ellipsis),
+              trailing: TextButton(onPressed: _load, child: const Text('Retry'))),
+        if (problem == null && shelves.isEmpty) const Padding(padding: EdgeInsets.all(24), child: Center(child: Loader())),
+        if (Prefs.account.value == null) Card(margin: const EdgeInsets.fromLTRB(16, 4, 16, 4), color: const Color(0xFF2E2547), child: ListTile(leading: const Icon(Icons.account_circle_outlined), title: const Text('Sign in for your playlists and recommendations'), trailing: const Icon(Icons.chevron_right), onTap: () => open(const SignInPage()))),
+        for (final sh in shelves) shelf(context, sh.title, sh.items),
+        const SizedBox(height: 12),
+      ]));
+
+  Widget get exploreTab => ListView(children: [
+        heading('Explore'),
+        Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+            child: Wrap(spacing: 10, runSpacing: 10, children: [
+              for (final g in ['Pop', 'Hip hop', 'Rock', 'Chill', 'Workout', 'Focus', 'K-pop', 'Anime', 'Latin', 'Electronic', 'R&B', 'Study']) ActionChip(label: Text(g), shape: const StadiumBorder(), onPressed: () => open(SearchPage(query: '$g music'))),
             ])),
-        1 => ListView(children: [
-            heading('Explore'),
-            Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: Wrap(spacing: 10, runSpacing: 10, children: [
-                  for (final g in ['Pop', 'Hip hop', 'Rock', 'Chill', 'Workout', 'Focus', 'K-pop', 'Anime', 'Latin', 'Electronic', 'R&B', 'Study'])
-                    ActionChip(label: Text(g), shape: const StadiumBorder(), onPressed: () => open(SearchPage(query: '$g music'))),
-                ])),
-          ]),
-        _ => ListenableBuilder(
-            listenable: Listenable.merge([Prefs.liked, Prefs.recent, Prefs.account]),
-            builder: (_, __) => ListView(children: [
-                  heading('Library'),
-                  if (Prefs.account.value == null)
-                    ListTile(leading: const Icon(Icons.account_circle_outlined), title: const Text('Sign in to see your playlists'), trailing: const Icon(Icons.chevron_right), onTap: () => open(const SignInPage())),
-                  for (final c in mine)
-                    ListTile(
-                        leading: c.art.isEmpty ? const CircleAvatar(radius: 26, child: Icon(Icons.favorite)) : cover(c.art, size: 52, radius: 14),
-                        title: Text(c.title, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        subtitle: Text(c.sub, maxLines: 1, overflow: TextOverflow.ellipsis),
-                        onTap: () => open(PlaylistPage(c))),
-                  shelf(context, 'Hearted on this device', Prefs.liked.value),
-                  shelf(context, 'Recently played', Prefs.recent.value),
-                ])),
-      };
+      ]);
+
+  Widget get libraryTab => ListenableBuilder(
+      listenable: Listenable.merge([Prefs.liked, Prefs.recent, Prefs.account]),
+      builder: (_, __) => ListView(children: [
+            heading('Library'),
+            if (Prefs.account.value == null) ListTile(leading: const Icon(Icons.account_circle_outlined), title: const Text('Sign in to see your playlists'), trailing: const Icon(Icons.chevron_right), onTap: () => open(const SignInPage())),
+            for (final c in mine)
+              ListTile(
+                  leading: c.art.isEmpty ? const CircleAvatar(radius: 26, child: Icon(Icons.favorite)) : cover(c.art, size: 52, radius: 14),
+                  title: Text(c.title, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  subtitle: Text(c.sub, maxLines: 1, overflow: TextOverflow.ellipsis),
+                  onTap: () => open(PlaylistPage(c))),
+            shelf(context, 'Hearted on this device', Prefs.liked.value),
+            shelf(context, 'Recently played', Prefs.recent.value),
+          ]));
+
+  // IndexedStack keeps all three tabs alive, so switching tabs never loses your place or reloads anything.
+  Widget page() => IndexedStack(index: tab, children: [homeTab, exploreTab, libraryTab]);
 
   static const items = [(Icons.home_outlined, Icons.home, 'Home'), (Icons.explore_outlined, Icons.explore, 'Explore'), (Icons.library_music_outlined, Icons.library_music, 'Library')];
 
   @override
   Widget build(BuildContext context) {
     final wide = MediaQuery.sizeOf(context).shortestSide >= 600;
-    return Scaffold(
+    return Backdrop(
+        child: Scaffold(
       body: SafeArea(
           bottom: false,
           child: Row(children: [
@@ -448,7 +580,7 @@ class _ShellState extends State<Shell> {
                           padding: const EdgeInsets.all(6),
                           child: Row(children: [for (var n = 0; n < items.length; n++) Expanded(child: NavPill(items[n].$1, items[n].$2, items[n].$3, n == tab, () => setState(() => tab = n)))]))))),
       ]),
-    );
+    ));
   }
 }
 
@@ -493,7 +625,8 @@ class _SearchPageState extends State<SearchPage> {
   }
 
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => Backdrop(
+          child: Scaffold(
         appBar: AppBar(
             scrolledUnderElevation: 0,
             surfaceTintColor: Colors.transparent,
@@ -506,7 +639,7 @@ class _SearchPageState extends State<SearchPage> {
           Expanded(child: trackList(res)),
         ]),
         bottomNavigationBar: SafeArea(top: false, child: const MiniPlayer()),
-      );
+      ));
 }
 
 class SettingsPage extends StatelessWidget {
@@ -515,7 +648,8 @@ class SettingsPage extends StatelessWidget {
   Widget build(BuildContext context) {
     Widget sw(String t, String sub, ValueNotifier<bool> n) => ValueListenableBuilder<bool>(valueListenable: n, builder: (_, v, __) => SwitchListTile(title: Text(t), subtitle: Text(sub), value: v, onChanged: (x) => n.value = x));
     Widget group(String t) => Padding(padding: const EdgeInsets.fromLTRB(20, 20, 20, 4), child: Text(t, style: TextStyle(color: Theme.of(context).colorScheme.primary, fontWeight: FontWeight.w700)));
-    return Scaffold(
+    return Backdrop(
+        child: Scaffold(
       appBar: AppBar(scrolledUnderElevation: 0, surfaceTintColor: Colors.transparent, backgroundColor: Colors.transparent, title: const Text('Settings')),
       body: ListView(children: [
         group('Account'),
@@ -530,6 +664,14 @@ class SettingsPage extends StatelessWidget {
         group('Playback'),
         sw('Data saver', 'Use smaller audio files. Applies to the next song.', Prefs.saver),
         group('Library'),
+        ListTile(
+            title: const Text('Clear saved covers and lists'),
+            subtitle: const Text('Frees space. They are saved again as you browse.'),
+            leading: const Icon(Icons.delete_outline),
+            onTap: () async {
+              final mb = await Disk.clear();
+              if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Freed ${mb.toStringAsFixed(1)} MB')));
+            }),
         ListTile(title: const Text('Clear recently played'), leading: const Icon(Icons.history), onTap: () {
           Prefs.clearHistory();
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Cleared')));
@@ -537,7 +679,7 @@ class SettingsPage extends StatelessWidget {
         group('About'),
         const ListTile(title: Text('Briars Music'), subtitle: Text('YouTube Music client for iPhone and iPad')),
       ]),
-    );
+    ));
   }
 }
 
@@ -703,7 +845,8 @@ class WavePainter extends CustomPainter {
 class SignInPage extends StatelessWidget {
   const SignInPage({super.key});
   @override
-  Widget build(BuildContext context) => Scaffold(
+  Widget build(BuildContext context) => Backdrop(
+      child: Scaffold(
       appBar: AppBar(scrolledUnderElevation: 0, surfaceTintColor: Colors.transparent, title: const Text('Sign in to YouTube Music')),
       body: InAppWebView(
           initialUrlRequest: URLRequest(url: WebUri('https://accounts.google.com/ServiceLogin?ltmpl=music&service=youtube&continue=https%3A%2F%2Fmusic.youtube.com%2F')),
@@ -715,7 +858,7 @@ class SignInPage extends StatelessWidget {
               Prefs.signIn(cs.map((x) => '${x.name}=${x.value}').join('; '));
               if (context.mounted) Navigator.pop(context);
             }
-          }));
+          })));
 }
 
 const swatches = [0xFFBBA6EE, 0xFFEF8FB0, 0xFFFF8A65, 0xFFFFD54F, 0xFF81C784, 0xFF4DB6AC, 0xFF64B5F6, 0xFF9575CD, 0xFFE57373, 0xFF90A4AE];
@@ -731,6 +874,7 @@ class PlaylistPage extends StatefulWidget {
 class _PlaylistPageState extends State<PlaylistPage> {
   List<Track>? tracks;
   String? err;
+  bool offline = false;
   late final Future<ColorScheme>? auto = widget.c.art.isEmpty ? null : coverScheme(widget.c.art);
 
   @override
@@ -739,12 +883,37 @@ class _PlaylistPageState extends State<PlaylistPage> {
     _go();
   }
 
+  /// Shows the saved copy at once (so it opens instantly, even offline), then refreshes it from YouTube.
   Future<void> _go() async {
+    final key = 'pl-${widget.c.id}';
+    try {
+      final j = await Disk.readJson(key);
+      if (j is List && mounted && tracks == null) {
+        final saved = [for (final e in j) Track.fromJson(e as Map<String, dynamic>)];
+        if (saved.isNotEmpty) setState(() => tracks = saved);
+      }
+    } catch (_) {}
     try {
       final t = await playlistTracks(widget.c.id, widget.c.art);
-      if (mounted) setState(() => tracks = t);
+      if (!mounted) return;
+      setState(() {
+        tracks = t;
+        err = null;
+        offline = false;
+      });
+      if (t.isNotEmpty) {
+        Disk.writeJson(key, [for (final x in t) x.toJson()]);
+        Disk.prefetch(t.map((x) => x.art));
+      }
     } catch (e) {
-      if (mounted) setState(() => err = '$e');
+      if (!mounted) return;
+      setState(() {
+        if (tracks == null) {
+          err = '$e';
+        } else {
+          offline = true;
+        }
+      });
     }
   }
 
@@ -795,7 +964,8 @@ class _PlaylistPageState extends State<PlaylistPage> {
               final accent = mine?['c'] != null ? Color(mine!['c'] as int) : snap.data?.primary ?? seed;
               final list = tracks ?? [];
               final top = MediaQuery.paddingOf(context).top + kToolbarHeight;
-              return Scaffold(
+              return Backdrop(
+                  child: Scaffold(
                 extendBodyBehindAppBar: true,
                 appBar: AppBar(scrolledUnderElevation: 0, surfaceTintColor: Colors.transparent, backgroundColor: Colors.transparent, actions: [IconButton(icon: const Icon(Icons.palette_outlined), onPressed: _customize)]),
                 bottomNavigationBar: SafeArea(top: false, child: const MiniPlayer()),
@@ -813,6 +983,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
                           const SizedBox(height: 14),
                           if (tracks == null && err == null) const Padding(padding: EdgeInsets.all(8), child: Loader(size: 36)),
                           if (err != null) Text(err!, maxLines: 3),
+                          if (offline) const Text('Offline. Showing the saved songs.', style: TextStyle(color: Colors.white60)),
                           if (tracks != null && tracks!.isEmpty && err == null) const Text('No songs here yet.', style: TextStyle(color: Colors.white60)),
                           if (list.isNotEmpty)
                             Row(mainAxisAlignment: MainAxisAlignment.center, children: [
@@ -821,7 +992,7 @@ class _PlaylistPageState extends State<PlaylistPage> {
                               FilledButton.tonalIcon(onPressed: () => player.start((List.of(list)..shuffle()), 0), icon: const Icon(Icons.shuffle), label: const Text('Shuffle')),
                             ]),
                         ]))),
-              );
+              ));
             });
       });
 }

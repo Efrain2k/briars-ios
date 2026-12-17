@@ -164,4 +164,27 @@ void main() {
       expect(c.first.art, equals('https://lh3.googleusercontent.com/abc=w544-h544-l90-rj'));
     });
   });
+
+  group('saving for offline', () {
+    test('a home page survives being saved and loaded', () {
+      final shelf = Shelf('Quick picks', [
+        Track(id: 'a', title: 'A', artist: 'X', art: 'small', bigArt: 'big', length: const Duration(seconds: 61)),
+        Coll('VLPLmix', 'Mix', 'Playlist', 'cover'),
+      ]);
+      final back = Shelf.fromJson(shelf.toJson());
+      expect(back.title, equals('Quick picks'));
+      expect(back.items, hasLength(2));
+      final t = back.items[0] as Track;
+      expect(t.id, equals('a'));
+      expect(t.length, equals(const Duration(seconds: 61)));
+      final c = back.items[1] as Coll;
+      expect(c.id, equals('VLPLmix'));
+      expect(c.art, equals('cover'));
+    });
+
+    test('a track without a length survives too', () {
+      final t = Track.fromJson(Track(id: 'a', title: 'A', artist: 'X', art: 's', bigArt: 'b').toJson());
+      expect(t.length, isNull);
+    });
+  });
 }
